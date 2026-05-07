@@ -1,9 +1,11 @@
 import { useEffect, useState } from "react";
 import api from "../api";
 import { useNavigate } from "react-router-dom";
+import { useAuth } from "../context/AuthContext";
 
 export default function BloodTesting() {
   const navigate = useNavigate();
+  const { auth, logout } = useAuth();
 
   const [pending, setPending] = useState([]);
   const [tested, setTested] = useState([]);

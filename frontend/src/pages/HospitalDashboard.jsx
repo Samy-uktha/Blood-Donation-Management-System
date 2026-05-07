@@ -333,7 +333,12 @@ export default function HospitalDashboard() {
                   {r.status !== "COMPLETED" && r.status !== "CANCELLED" && (
                     <button
                       onClick={() => cancelRequest(r.id)}
-                      className="text-xs bg-red-100 text-red-600 px-3 py-1 rounded hover:bg-red-200 transition-colors"
+                      disabled={r.status === "PARTIALLY_FULFILLED"}
+                      className={`text-xs px-3 py-1 rounded transition-colors ${
+                        r.status === "PARTIALLY_FULFILLED"
+                          ? "bg-gray-100 text-gray-400 cursor-not-allowed"
+                          : "bg-red-100 text-red-600 hover:bg-red-200"
+                      }`}
                     >
                       Cancel
                     </button>
