@@ -41,140 +41,57 @@ const getMyProfile = async (req, res) => {
 };
 
 const donate = async (req, res) => {
-  console.log('Donate request body:', req.body);
   const userId = req.user.id;
   const { blood_bank_id, units_collected } = req.body;
+
   if (!blood_bank_id)
     return res.status(400).json({ error: 'blood_bank_id required' });
+
   const units = units_collected !== undefined ? parseInt(units_collected) : 3;
-  if (isNaN(units) || units < 1 || units > 5)
-    return res.status(400).json({ error: 'units_collected must be between 1 and 5' });
+  if (isNaN(units) || units < 1 || units > 8)
+    return res.status(400).json({ error: 'units_collected must be between 1 and 8' });
 
-  const client = await pool.connect();
   try {
-    await client.query('BEGIN');
-
-    // 1. Get donor
-    const donorResult = await client.query(
-      'SELECT id FROM donors WHERE user_id = $1', [userId]
+    const result = await pool.query(
+      'SELECT * FROM process_donation($1, $2, $3)',
+      [userId, blood_bank_id, units]
     );
-    if (donorResult.rows.length === 0) {
-      await client.query('ROLLBACK');
-      return res.status(404).json({ error: 'Donor not found' });
-    }
-    const donorId = donorResult.rows[0].id;
-
-    // 2. Check passed screening
-    const screenResult = await client.query(
-      `SELECT id FROM donor_screening
-       WHERE donor_id = $1 AND status = 'PASSED'
-       ORDER BY screening_date DESC LIMIT 1`,
-      [donorId]
-    );
-    if (screenResult.rows.length === 0) {
-      await client.query('ROLLBACK');
-      return res.status(400).json({ error: 'No passed screening found. Complete screening before donating.' });
-    }
-    const screeningId = screenResult.rows[0].id;
-
-    // 3. Insert donation
-    const donationResult = await client.query(
-      `INSERT INTO donations (donor_id, blood_bank_id, screening_id, donation_date, units_collected)
-       VALUES ($1, $2, $3, CURRENT_DATE, $4) RETURNING *`,
-      [donorId, blood_bank_id, screeningId, units]
-    );
-    const donation = donationResult.rows[0];
-
-    // 4. Split into blood_units via Postgres function
-    await client.query(
-      'SELECT split_donation_into_units($1)',
-      [donation.id]
-    );
-
-    await client.query('COMMIT');
-    res.status(201).json(donation);
+    res.status(201).json(result.rows[0]);
   } catch (err) {
-    await client.query('ROLLBACK');
+    if (err.message.startsWith('DONOR_NOT_FOUND'))
+      return res.status(404).json({ error: 'Donor not found' });
+    if (err.message.startsWith('NO_PASSED_SCREENING'))
+      return res.status(400).json({ error: 'No passed screening found. Complete screening before donating.' });
+    if (err.message.startsWith('INVALID_UNITS'))
+      return res.status(400).json({ error: err.message });
+
     console.error(err);
     res.status(500).json({ error: 'Server error' });
-  } finally {
-    client.release();
   }
 };
 
 const getEligibility = async (req, res) => {
   const userId = req.user.id;
-
   try {
-    // 1. Get donor_id
     const donorRes = await pool.query(
-      'SELECT id FROM donors WHERE user_id = $1',
-      [userId]
+      'SELECT id FROM donors WHERE user_id = $1', [userId]
     );
-
-    if (donorRes.rows.length === 0) {
+    if (donorRes.rows.length === 0)
       return res.status(404).json({ error: 'Donor not found' });
-    }
 
     const donorId = donorRes.rows[0].id;
 
-    // 🔥 2. Call screening validity function
     const result = await pool.query(
-      'SELECT * FROM check_screening_validity($1)',
-      [donorId]
+      'SELECT * FROM get_donor_eligibility($1)', [donorId]
     );
 
-    const screeningData = result.rows[0];
+    const row = result.rows[0];
 
-    // 🔥 3. Also get screening status (PASSED/FAILED)
-    const screeningRes = await pool.query(
-      `SELECT status, screening_date,remarks,last_donation_date
-       FROM donor_screening
-       WHERE donor_id = $1
-       ORDER BY screening_date DESC
-       LIMIT 1`,
-      [donorId]
-    );
-      // after fetching screeningRes
-
-      if (screeningRes.rows.length === 0) {
-        return res.json({
-          eligibility_status: 'NO_SCREENING' // or RE_SCREEN_REQUIRED
-        });
-      }
-
-      const latest = screeningRes.rows[0];
-
-    // ❌ Screening failed
-    if (latest.status === 'FAILED') {
-
-        // 🔥 CHECK REASON
-        if (latest.remarks && latest.remarks.toLowerCase().includes('donation too recent')){
-          return res.json({
-            eligibility_status: 'DONATION_TOO_RECENT',
-            latest_screening_date: latest.screening_date,
-            last_donation_date: latest.last_donation_date 
-          });
-        }
-
-        return res.json({
-          eligibility_status: 'SCREENING_FAILED',
-          latest_screening_date: latest.screening_date
-        });
-      }
-
-    // ⚠️ Re-screen required
-    if (screeningData.screening_status === 'RE_SCREEN_REQUIRED') {
-      return res.json({
-        eligibility_status: 'SCREENING_EXPIRED',
-        latest_screening_date: screeningData.last_screening_date
-      });
-    }
-
-    // ✅ Eligible (screening-wise)
     res.json({
-      eligibility_status: 'ELIGIBLE',
-      latest_screening_date: screeningData.last_screening_date
+      eligibility_status:    row.eligibility_status,
+      latest_screening_date: row.latest_screening_date,
+      last_donation_date:    row.last_donation_date,
+      eligible_after:        row.eligible_after,
     });
 
   } catch (err) {
@@ -183,4 +100,91 @@ const getEligibility = async (req, res) => {
   }
 };
 
-module.exports = { createDonor, getMyProfile, donate, getEligibility };
+const getDonationHistory = async (req, res) => {
+  const userId = req.user.id;
+
+  try {
+    const donorRes = await pool.query(
+      'SELECT id FROM donors WHERE user_id = $1',
+      [userId]
+    );
+
+    if (donorRes.rows.length === 0)
+      return res.status(404).json({ error: 'Donor not found' });
+
+    const donorId = donorRes.rows[0].id;
+
+    const result = await pool.query(
+      `SELECT d.id, d.donation_date, d.units_collected,
+              bb.name as blood_bank_name,
+              bb.city as blood_bank_city,
+              bb.id as blood_bank_id
+       FROM donations d
+       JOIN blood_banks bb ON bb.id = d.blood_bank_id
+       WHERE d.donor_id = $1
+       ORDER BY d.donation_date DESC`,
+      [donorId]
+    );
+
+    res.json(result.rows);
+
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Server error' });
+  }
+};
+
+// ✅ FIXED: Returns hospitals in the same state as the donor
+// so the donor can choose where to go for screening
+const getDonorHospitals = async (req, res) => {
+  try {
+    // Step 1: get the donor's state from the users table
+    const userResult = await pool.query(
+      'SELECT state FROM users WHERE id = $1',
+      [req.user.id]
+    );
+
+    if (userResult.rows.length === 0)
+      return res.status(404).json({ error: 'User not found' });
+
+    const userState = userResult.rows[0].state;
+
+    if (!userState || userState.trim() === '') {
+      return res.status(400).json({ error: 'Your profile does not have a state set. Please update your profile.' });
+    }
+
+    console.log('Donor user id:', req.user.id, '| state:', JSON.stringify(userState));
+
+    // Step 2: find all hospitals whose linked user account has a matching state
+    // Uses ILIKE for case-insensitive matching and trims whitespace on both sides
+    const result = await pool.query(
+  `SELECT *
+   FROM hospitals_list_view
+   WHERE TRIM(LOWER(state)) = TRIM(LOWER($1))
+   ORDER BY hospital_name ASC`,
+  [userState]
+
+    );
+
+    console.log('Hospitals matched:', result.rows.length);
+
+    // Step 3: if nothing found, return empty list with a helpful message header
+    if (result.rows.length === 0) {
+      return res.json([]);   // frontend will show "no hospitals in your state"
+    }
+
+    res.json(result.rows);
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Error fetching hospitals' });
+  }
+};
+
+module.exports = {
+  createDonor,
+  getMyProfile,
+  donate,
+  getEligibility,
+  getDonationHistory,
+  getDonorHospitals,
+};
